@@ -38,6 +38,10 @@ Godot yourself.
 - The bridge is started with the shell's environment, so a `GODOT_BIN` or a
   `PATH` entry that exists in a terminal but not in the editor's inherited
   environment is still visible to it.
+- "no free port in 6010..6099" on Windows: Hyper-V/WinNAT reserve whole blocks
+  of ports that refuse `bind` while looking idle, so the fixed range could be
+  unusable end to end. The bridge now falls back to an OS-assigned ephemeral
+  port when the preferred range is gone.
 - A Godot that never opened its language server port is killed when the start
   gives up, instead of outliving the bridge.
 

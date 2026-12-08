@@ -176,11 +176,7 @@ fn run(options: Options) -> Result<(), String> {
 
     // Everything after `initialize` is forwarded as it arrives; the bridge only
     // reads it far enough to keep the document set that a restart needs.
-    loop {
-        let body = match read_frame(&mut input).map_err(|error| format!("stdin: {error}"))? {
-            Some(body) => body,
-            None => break,
-        };
+    while let Some(body) = read_frame(&mut input).map_err(|error| format!("stdin: {error}"))? {
         match forward(&session, &output, &body) {
             Flow::Forward => {}
             Flow::Stop => break,
@@ -606,14 +602,49 @@ fn notify(output: &Arc<Mutex<io::Stdout>>, kind: u8, text: &str) {
 }
 
 /// A port this bridge can give the engine, away from the editor's own.
+///
+/// The preferred range is tried first so the engine stays off Godot's default
+/// (6005) and the debug adapter's (6006). It is not always there to be had:
+/// Windows keeps blocks of ports for WinNAT/Hyper-V, and a port in one of them
+/// refuses `bind` however idle it is -- `netsh interface ipv4 show
+/// excludedportrange protocol=tcp` lists the blocks, and 6010..6099 can sit
+/// wholly inside one. So when the range is gone the OS is asked for an
+/// ephemeral port, which it never hands out from a reserved block.
 fn free_port() -> Result<u16, String> {
     for port in PORT_FIRST..=PORT_LAST {
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
             return Ok(port);
         }
     }
+
+    // Port 0 asks the OS to choose. Bind, take note of the port, then let go of
+    // it: the engine has to bind it next and only one of us can hold it.
+    for _ in 0..4 {
+        let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) else {
+            break;
+        };
+        let port = listener
+            .local_addr()
+            .map_err(|error| format!("a port was offered but not named: {error}"))?
+            .port();
+        drop(listener);
+        // A bound port is never handed to anyone else, so this only triggers if
+        // the OS offered one of these while it was free -- which would put a
+        // Godot window the user opens later in our way. Ask again.
+        if port != 6005 && port != 6006 {
+            return Ok(port);
+        }
+    }
+
+    let hint = if cfg!(windows) {
+        " On Windows, `netsh interface ipv4 show excludedportrange protocol=tcp` lists \
+         ranges reserved by Hyper-V/WinNAT, which refuse to bind."
+    } else {
+        ""
+    };
     Err(format!(
-        "no free port in {PORT_FIRST}..{PORT_LAST} for the language server"
+        "no free port for the language server: nothing in {PORT_FIRST}..{PORT_LAST} \
+         can be bound and the system would not give an ephemeral one.{hint}"
     ))
 }
 
@@ -1051,5 +1082,17 @@ mod tests {
         assert!(glob("a/**", "a/b/c"));
         assert!(glob("gam?", "game"));
         assert!(!glob("gam?", "games"));
+    }
+
+    /// The port the bridge hands the engine has to be one the engine can take:
+    /// a Windows exclusion block makes every port in a range fail `bind` while
+    /// looking free, which is what made the old fixed range a dead end.
+    #[test]
+    fn the_port_handed_to_the_engine_is_bindable() {
+        let port = free_port().expect("a port");
+        assert_ne!(port, 6005, "Godot's own default");
+        assert_ne!(port, 6006, "the debug adapter's default");
+        TcpListener::bind(("127.0.0.1", port))
+            .expect("the engine must be able to bind the port the bridge chose");
     }
 }
